@@ -475,6 +475,31 @@ pub fn pause_media(hidden: &[MediaWindow], shown: &[MediaWindow]) -> Vec<PausedM
     paused
 }
 
+/// The 재생 step: plays the media Windows would pick for the play/pause key, unless it already plays.
+pub fn play_media() {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+    let Ok(manager) = Manager::RequestAsync().and_then(|op| op.join()) else { return };
+    let Ok(session) = manager.GetCurrentSession() else { return };
+    let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|s| s == Status::Playing);
+    if !playing {
+        let _ = session.TryPlayAsync().and_then(|op| op.join());
+    }
+}
+
+/// The 일시 정지 step: pauses everything that is playing. Returns what it paused, to play it again.
+pub fn pause_all_media() -> Vec<PausedMedia> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+    let mut paused = Vec::new();
+    for (id, session) in media_sessions() {
+        let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|s| s == Status::Playing);
+        if playing && session.TryPauseAsync().and_then(|op| op.join()).unwrap_or(false) {
+            paused.push((id, media_title(&session)));
+        }
+    }
+    paused
+}
+
 /// Plays again what `pause_media` paused, if it is still paused and still the same media.
 pub fn resume_media(items: &[PausedMedia]) {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
@@ -834,6 +859,10 @@ pub fn maximize(w: &WinRef) -> bool {
         return false;
     }
     unsafe { ShowWindowAsync(hwnd(w.hwnd), SW_MAXIMIZE).as_bool() }
+}
+
+pub fn is_maximized(w: &WinRef) -> bool {
+    still_valid(w) && unsafe { IsZoomed(hwnd(w.hwnd)).as_bool() }
 }
 
 /// Undo of maximize: only if it is still maximized.

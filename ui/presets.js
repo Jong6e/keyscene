@@ -33,15 +33,17 @@ const CATALOG = [
     { key: "speaker_mute", label: "스피커 음소거…", desc: "음소거 · 음소거 해제 · 전환", form: "bool", make: () => ({ kind: "speaker_mute", mute: true, toggle: false }) },
     { key: "speaker_volume", label: "음량 맞추기…", form: "volume", make: () => ({ kind: "speaker_volume", percent: 30 }) },
     { key: "mic_mute", label: "마이크 음소거…", desc: "음소거 · 음소거 해제 · 전환", form: "bool", make: () => ({ kind: "mic_mute", mute: true, toggle: false }) },
-    { key: "media:play_pause", label: "재생/일시 중지", make: () => ({ kind: "media", key: "play_pause" }) },
+    { key: "media:play", label: "재생", desc: "멈춘 미디어를 재생 · 이미 재생 중이면 그대로", make: () => ({ kind: "media", key: "play" }) },
+    { key: "media:pause", label: "일시 정지", desc: "재생 중인 미디어를 모두 멈춤", make: () => ({ kind: "media", key: "pause" }) },
+    { key: "media:play_pause", label: "재생/일시 정지 전환", desc: "미디어 키 · 지금과 반대로", make: () => ({ kind: "media", key: "play_pause" }) },
     { key: "media:next", label: "다음 곡", make: () => ({ kind: "media", key: "next" }) },
     { key: "media:previous", label: "이전 곡", make: () => ({ kind: "media", key: "previous" }) },
   ] },
   { cat: "화면 · 탐색기", items: [
     { key: "desktop_icons", label: "바탕 화면 아이콘 숨기기·표시…", desc: "숨기기 · 표시 · 전환", form: "bool", make: () => ({ kind: "desktop_icons", hide: true, toggle: false }) },
     { key: "hidden_items", label: "숨긴 항목 표시·숨기기…", desc: "표시 · 숨기기 · 전환", form: "bool", make: () => ({ kind: "hidden_items", show: true, toggle: false }) },
-    { key: "selection_hidden", label: "선택한 항목 숨기기/숨김 해제", desc: "탐색기·바탕 화면에서 선택한 항목",
-      make: () => ({ kind: "selection_hidden" }) },
+    { key: "selection_hidden", label: "선택한 항목 숨기기·숨김 해제…", desc: "탐색기·바탕 화면에서 선택한 항목 · 숨기기 · 숨김 해제 · 전환", form: "bool",
+      make: () => ({ kind: "selection_hidden", hide: true, toggle: false }) },
     { key: "folder_tree", label: "하위 항목까지 숨기기…", desc: "폴더 안 전체를 한 번에", form: "folder_tree",
       make: () => ({ kind: "folder_tree", path: "", hide: true, include_self: true, selected: true }) },
     { key: "theme", label: "어둡게·밝게 모드…", desc: "어둡게 · 밝게 · 전환", form: "bool", make: () => ({ kind: "theme", dark: true, toggle: false }) },
@@ -72,7 +74,7 @@ const RESTORE_LABEL = "다시 누르면 원래대로";
 const NEW_NAME = "새 단축키"; // name of a card that has none
 
 /// Same rule as Step::restorable in src/preset.rs. The "전환" (toggle: true) forms of the five
-/// on/off steps are restorable too; folder_tree and selection_hidden are not.
+/// on/off steps are restorable too; folder_tree and selection_hidden are not. 일시 정지 is.
 /// Same rule as Preset::cycles: two or more window sets make every press run the steps again.
 function cycles(p) {
   return p.steps.some((s) => s.kind === "window_sets" && (s.sets?.length ?? 0) >= 2);
@@ -83,6 +85,7 @@ function isRestorable(step) {
   // One set: pressing again puts the windows back. Two or more: each press shows the next set.
   if (step.kind === "window_sets") return (step.sets?.length ?? 0) === 1;
   if (step.kind === "open_app") return (step.on_restore ?? "keep") !== "keep";
+  if (step.kind === "media") return step.key === "pause";
   return ["show_desktop", "active_window", "speaker_mute", "speaker_volume", "mic_mute",
     "desktop_icons", "hidden_items", "theme"].includes(step.kind);
 }
@@ -140,10 +143,10 @@ function stepTitle(s) {
     case "speaker_mute": return s.toggle ? "스피커 음소거 전환" : s.mute ? "스피커 음소거" : "스피커 음소거 해제";
     case "speaker_volume": return `음량 ${s.percent}%로 맞추기`;
     case "mic_mute": return s.toggle ? "마이크 음소거 전환" : s.mute ? "마이크 음소거" : "마이크 음소거 해제";
-    case "media": return { play_pause: "재생/일시 중지", next: "다음 곡", previous: "이전 곡" }[s.key];
+    case "media": return { play: "재생", pause: "일시 정지", play_pause: "재생/일시 정지 전환", next: "다음 곡", previous: "이전 곡" }[s.key];
     case "desktop_icons": return s.toggle ? "바탕 화면 아이콘 전환" : s.hide ? "바탕 화면 아이콘 숨기기" : "바탕 화면 아이콘 표시";
     case "hidden_items": return s.toggle ? "숨긴 항목 전환" : s.show ? "숨긴 항목 표시" : "숨긴 항목 숨기기";
-    case "selection_hidden": return "선택한 항목 숨기기/숨김 해제";
+    case "selection_hidden": return s.toggle ? "선택한 항목 숨기기 전환" : s.hide ? "선택한 항목 숨기기" : "선택한 항목 숨김 해제";
     case "folder_tree": return s.hide ? "하위 항목까지 숨기기" : "하위 항목까지 숨김 해제";
     case "theme": return s.toggle ? "어둡게·밝게 모드 전환" : s.dark ? "어둡게 모드로 전환" : "밝게 모드로 전환";
     case "monitor_off": return "모니터 끄기";
@@ -347,6 +350,34 @@ async function runPreset(id) {
   }
 }
 
+const duplicating = new Set();
+/// Copies a card right below itself (steps and options, no key) and opens the copy with its name selected.
+async function duplicatePreset(id) {
+  if (duplicating.has(id)) return;
+  duplicating.add(id);
+  renderList();
+  try {
+    saveName(id); // a name still on its timer is part of what gets copied
+    await saveChains[id];
+    const before = new Set(presets.map((p) => p.id));
+    const data = await invoke("duplicate_preset", { id });
+    const added = data.presets.find((p) => !before.has(p.id));
+    delete cardErrors[id];
+    applyData(data);
+    if (added) {
+      setOpen(added.id);
+      const input = document.querySelector(`[data-key="name:${CSS.escape(added.id)}"]`);
+      input?.focus();
+      input?.select();
+    }
+  } catch (err) {
+    cardErrors[id] = String(err);
+  } finally {
+    duplicating.delete(id);
+    renderList();
+  }
+}
+
 const deleting = new Set();
 async function deletePreset(id) {
   if (deleting.has(id)) return; // a second click while the first is on its way
@@ -484,6 +515,8 @@ function renderCard(p) {
           renderList();
           document.querySelector(`[data-key="del-no:${CSS.escape(p.id)}"]`)?.focus();
         } }, "삭제"),
+      h("button", { type: "button", class: "button", "data-key": `dup:${p.id}`, disabled: duplicating.has(p.id),
+        title: "동작과 설정을 복사합니다. 키는 비워 둡니다.", onclick: () => duplicatePreset(p.id) }, "복제"),
       h("button", {
         type: "button", class: "button primary", "data-key": `run:${p.id}`,
         disabled: isBusy || (!p.running && p.steps.length === 0),
@@ -813,6 +846,7 @@ const BOOL_FORMS = {
   desktop_icons: { field: "hide", label: "바탕 화면 아이콘", options: [{ value: true, label: "숨기기" }, { value: false, label: "표시" }, TOGGLE] },
   hidden_items: { field: "show", label: "숨긴 항목", options: [{ value: true, label: "표시" }, { value: false, label: "숨기기" }, TOGGLE] },
   theme: { field: "dark", label: "Windows 테마", options: [{ value: true, label: "어둡게" }, { value: false, label: "밝게" }, TOGGLE] },
+  selection_hidden: { field: "hide", label: "선택한 항목", options: [{ value: true, label: "숨기기" }, { value: false, label: "숨김 해제" }, TOGGLE] },
 };
 
 const FORMS = {

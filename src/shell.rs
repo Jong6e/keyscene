@@ -20,11 +20,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW, GetForegroundWindow};
 
-/// Returns a message only when something went wrong.
-pub fn toggle_selection() -> Option<String> {
+/// Hides (`Some(true)`) or unhides (`Some(false)`) the selected items; `None` hides them unless
+/// all are hidden already. Returns a message only when something went wrong.
+pub fn hide_selection(hide: Option<bool>) -> Option<String> {
     match selection() {
         Ok(paths) if paths.is_empty() => None,
-        Ok(paths) => apply(&paths),
+        Ok(paths) => apply(&paths, hide),
         Err(e) => Some(e),
     }
 }
@@ -133,7 +134,7 @@ unsafe fn browser_of(dispatch: &IDispatch) -> windows::core::Result<IShellBrowse
     provider.QueryService(&SID_STopLevelBrowser)
 }
 
-fn apply(paths: &[String]) -> Option<String> {
+fn apply(paths: &[String], hide: Option<bool>) -> Option<String> {
     let mut targets = Vec::new();
     let mut system = 0;
     for p in paths {
@@ -161,7 +162,7 @@ fn apply(paths: &[String]) -> Option<String> {
             "선택한 항목은 드라이브이거나 Windows 보호 파일이라 바꿀 수 없습니다.".into()
         });
     }
-    let hide = !targets.iter().all(|(_, a)| a & FILE_ATTRIBUTE_HIDDEN.0 != 0);
+    let hide = hide.unwrap_or_else(|| !targets.iter().all(|(_, a)| a & FILE_ATTRIBUTE_HIDDEN.0 != 0));
     let mut done = 0;
     for (wide, attrs) in &targets {
         let mut next = if hide { attrs | FILE_ATTRIBUTE_HIDDEN.0 } else { attrs & !FILE_ATTRIBUTE_HIDDEN.0 };
@@ -212,9 +213,12 @@ mod tests {
         set_attrs(&sys, FILE_ATTRIBUTE_SYSTEM.0);
         let both = [sys.to_string_lossy().into_owned(), plain.to_string_lossy().into_owned()];
 
-        let msg = apply(&both).unwrap_or_default();
+        let msg = apply(&both, None).unwrap_or_default();
         let after = (attrs(&sys), attrs(&plain) & FILE_ATTRIBUTE_HIDDEN.0 != 0);
-        let only_sys = apply(&both[..1]);
+        let only_sys = apply(&both[..1], None);
+        // A fixed "hide" leaves an already hidden item hidden instead of flipping it back.
+        let again = apply(&both[1..], Some(true));
+        let still_hidden = attrs(&plain) & FILE_ATTRIBUTE_HIDDEN.0 != 0;
 
         set_attrs(&sys, FILE_ATTRIBUTE_NORMAL.0);
         set_attrs(&plain, FILE_ATTRIBUTE_NORMAL.0);
@@ -223,5 +227,6 @@ mod tests {
         assert!(msg.contains("시스템"), "{msg}");
         assert_eq!(after, (FILE_ATTRIBUTE_SYSTEM.0, true));
         assert!(only_sys.is_some_and(|m| m.contains("시스템")));
+        assert!(again.is_none() && still_hidden);
     }
 }

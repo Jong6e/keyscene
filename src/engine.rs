@@ -71,8 +71,9 @@ pub struct RunResult {
 }
 
 impl Undo {
-    /// False when the user has already put this back by hand, so restoring would change nothing.
-    /// Window entries are assumed to still matter.
+    /// False when the user has already put this back by hand, so restoring would change nothing:
+    /// a setting no longer has the value the preset left, no window it minimized is still down, no
+    /// window it brought up is still up, the window it opened is gone. Read once, when pressed.
     pub fn still_applies(&self) -> bool {
         match self {
             Undo::SpeakerMute { set, .. } => system::speaker_muted().is_ok_and(|now| now == *set),
@@ -81,9 +82,112 @@ impl Undo {
             Undo::DesktopIcons { set, .. } => explorer::desktop_icons_hidden().is_ok_and(|now| now == *set),
             Undo::HiddenItems { set, .. } => explorer::hidden_items_shown().is_ok_and(|now| now == *set),
             Undo::Theme { set, .. } => system::theme().is_ok_and(|now| now == *set),
-            _ => true,
+            Undo::Minimized { windows } => windows.iter().any(|w| system::still_valid(w) && !system::win_is_up(w)),
+            Undo::Shown { windows } => windows.iter().any(system::win_is_up),
+            Undo::Maximized { window } => system::is_maximized(window),
+            Undo::Topmost { window } => system::still_valid(window) && system::is_topmost_window(window.hwnd),
+            Undo::Opened { window, .. } => system::still_valid(window),
+            // Only the order windows come back in: nothing to put back on its own.
+            Undo::Stack { .. } => false,
+            Undo::AppsMuted { .. } | Undo::MediaPaused { .. } => true,
         }
     }
+
+    /// The value a setting entry set, as the fixed form of the step that made it.
+    fn as_fixed_step(&self) -> Option<Step> {
+        Some(match self {
+            Undo::SpeakerMute { set, .. } => Step::SpeakerMute { mute: *set, toggle: false },
+            Undo::MicMute { set, .. } => Step::MicMute { mute: *set, toggle: false },
+            Undo::DesktopIcons { set, .. } => Step::DesktopIcons { hide: *set, toggle: false },
+            Undo::HiddenItems { set, .. } => Step::HiddenItems { show: *set, toggle: false },
+            Undo::Theme { set, .. } => Step::Theme { dark: *set == (0, 0), toggle: false },
+            _ => return None,
+        })
+    }
+}
+
+/// What a "전환" step set when the preset ran (the last time, if it ran again since), as a step
+/// that sets exactly that. None when the step changed nothing.
+fn toggled_value(step: &Step, undo: &[Undo]) -> Option<Step> {
+    let kind = std::mem::discriminant(step);
+    undo.iter().rev().filter_map(Undo::as_fixed_step).find(|s| std::mem::discriminant(s) == kind)
+}
+
+/// The on/off settings in `steps`, each once: the last step of each kind wins, as when they ran.
+fn last_settings(steps: &[Step]) -> Vec<&Step> {
+    let mut seen = Vec::new();
+    let mut out: Vec<&Step> = steps
+        .iter()
+        .rev()
+        .filter(|s| matches!(s, Step::SpeakerMute { .. } | Step::MicMute { .. } | Step::DesktopIcons { .. } | Step::HiddenItems { .. } | Step::Theme { .. }))
+        .filter(|s| {
+            let kind = std::mem::discriminant(*s);
+            !seen.contains(&kind) && {
+                seen.push(kind);
+                true
+            }
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// Whether the on/off settings the preset sets (speaker, microphone, desktop icons, hidden items,
+/// theme) still have the values it set, read once when the shortcut is pressed. False means the
+/// user changed one by hand (or forgot the preset was on): the press then puts the preset's state
+/// back instead of restoring. Not counted, because people change them while a preset is on without
+/// meaning to leave it: windows and the volume level. A setting that can't be read counts as unchanged.
+pub fn still_in_effect(steps: &[Step], undo: &[Undo]) -> bool {
+    last_settings(steps).into_iter().all(|step| {
+        // A "전환" step is held to what it set when it ran (nothing to hold when it changed nothing).
+        let fixed = if step_is_toggle(step) { toggled_value(step, undo) } else { Some(step.clone()) };
+        match fixed {
+            Some(Step::SpeakerMute { mute, .. }) => system::speaker_muted().map_or(true, |now| now == mute),
+            Some(Step::MicMute { mute, .. }) => audio::muted().is_none_or(|now| now == mute),
+            Some(Step::DesktopIcons { hide, .. }) => explorer::desktop_icons_hidden().map_or(true, |now| now == hide),
+            Some(Step::HiddenItems { show, .. }) => explorer::hidden_items_shown().map_or(true, |now| now == show),
+            Some(Step::Theme { dark, .. }) => system::theme().map_or(true, |now| now == if dark { (0, 0) } else { (1, 1) }),
+            _ => true,
+        }
+    })
+}
+
+fn step_is_toggle(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::SpeakerMute { toggle: true, .. }
+            | Step::MicMute { toggle: true, .. }
+            | Step::DesktopIcons { toggle: true, .. }
+            | Step::HiddenItems { toggle: true, .. }
+            | Step::Theme { toggle: true, .. }
+    )
+}
+
+/// The steps a press runs again when the preset is on but a setting was changed by hand: the ones
+/// that set a state and can be repeated safely. Left out: steps that would do something twice
+/// (open a page or file, another copy of an app, keys, text, the next track), steps that act on
+/// whatever is in front or selected now, and one-off actions (lock, sleep, screenshot, wait).
+/// A "전환" step sets what it set the first time instead of flipping again.
+pub fn rerun_steps(steps: &[Step], undo: &[Undo]) -> Vec<Step> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            s if step_is_toggle(s) => toggled_value(s, undo),
+            Step::OpenApp { if_running: IfRunning::New, .. } => None,
+            Step::OpenApp { .. }
+            | Step::AppWindows { .. }
+            | Step::ShowDesktop
+            | Step::WindowSets { .. }
+            | Step::SpeakerMute { .. }
+            | Step::SpeakerVolume { .. }
+            | Step::MicMute { .. }
+            | Step::DesktopIcons { .. }
+            | Step::HiddenItems { .. }
+            | Step::Theme { .. }
+            | Step::Media { key: MediaKey::Play | MediaKey::Pause } => Some(step.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn step_name(step: &Step) -> &'static str {
@@ -100,10 +204,14 @@ fn step_name(step: &Step) -> &'static str {
         Step::SpeakerVolume { .. } => "음량 맞추기",
         Step::MicMute { toggle: true, .. } => "마이크 음소거 전환",
         Step::MicMute { .. } => "마이크 음소거",
+        Step::Media { key: MediaKey::Play } => "재생",
+        Step::Media { key: MediaKey::Pause } => "일시 정지",
         Step::Media { .. } => "미디어 키",
         Step::DesktopIcons { .. } => "바탕 화면 아이콘",
         Step::HiddenItems { .. } => "숨긴 항목",
-        Step::SelectionHidden => "선택한 항목 숨기기",
+        Step::SelectionHidden { toggle: true, .. } => "선택한 항목 숨기기 전환",
+        Step::SelectionHidden { hide: true, .. } => "선택한 항목 숨기기",
+        Step::SelectionHidden { .. } => "선택한 항목 숨김 해제",
         Step::FolderTree { hide: true, .. } => "하위 항목까지 숨기기",
         Step::FolderTree { hide: false, .. } => "하위 항목까지 숨김 해제",
         Step::Theme { .. } => "어둡게·밝게 모드",
@@ -310,10 +418,18 @@ fn run_step(step: &Step, front: Option<WinRef>, out: &mut RunResult) -> Result<(
                 out.undo.push(Undo::MicMute { was, set });
             }
         }
+        // Play and pause set the state instead of flipping it, so running them twice changes nothing.
+        Step::Media { key: MediaKey::Play } => with_timeout(Duration::from_secs(2), (), system::play_media),
+        Step::Media { key: MediaKey::Pause } => {
+            let paused = with_timeout(Duration::from_secs(2), Vec::new(), system::pause_all_media);
+            if !paused.is_empty() {
+                out.undo.push(Undo::MediaPaused { items: paused });
+            }
+        }
         Step::Media { key } => system::media_key(match key {
-            MediaKey::PlayPause => VK_MEDIA_PLAY_PAUSE,
             MediaKey::Next => VK_MEDIA_NEXT_TRACK,
             MediaKey::Previous => VK_MEDIA_PREV_TRACK,
+            _ => VK_MEDIA_PLAY_PAUSE,
         }),
         Step::DesktopIcons { hide, toggle } => {
             let was = explorer::desktop_icons_hidden()?;
@@ -361,8 +477,8 @@ fn run_step(step: &Step, front: Option<WinRef>, out: &mut RunResult) -> Result<(
                 return Err(msg);
             }
         }
-        Step::SelectionHidden => {
-            if let Some(msg) = crate::shell::toggle_selection() {
+        Step::SelectionHidden { hide, toggle } => {
+            if let Some(msg) = crate::shell::hide_selection((!*toggle).then_some(*hide)) {
                 return Err(msg);
             }
         }
@@ -768,6 +884,50 @@ pub fn restore(undo: Vec<Undo>, may_focus: bool) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::preset::{AppRef, AppSource};
+
+    #[test]
+    fn running_again_repeats_only_safe_steps() {
+        let steps = vec![
+            Step::SpeakerMute { mute: true, toggle: false },
+            Step::ShowDesktop,
+            Step::OpenUrl { url: "https://example.com".into(), browser: Default::default(), new_window: false, private: false },
+            Step::SendKeys { spec: "Control+KeyC".into() },
+            Step::Media { key: MediaKey::PlayPause },
+            Step::Media { key: MediaKey::Pause },
+            Step::DesktopIcons { hide: true, toggle: true },
+            Step::Theme { dark: true, toggle: true },
+        ];
+        // The icons step hid them on the first press; the theme step found nothing to change.
+        let undo = vec![Undo::SpeakerMute { was: false, set: true }, Undo::DesktopIcons { was: false, set: true }];
+        assert_eq!(
+            rerun_steps(&steps, &undo),
+            vec![
+                Step::SpeakerMute { mute: true, toggle: false },
+                Step::ShowDesktop,
+                Step::Media { key: MediaKey::Pause },
+                Step::DesktopIcons { hide: true, toggle: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn toggle_steps_hold_the_last_value_they_set() {
+        let step = Step::SpeakerMute { mute: true, toggle: true };
+        let undo = vec![Undo::SpeakerMute { was: false, set: true }, Undo::SpeakerMute { was: true, set: false }];
+        assert_eq!(toggled_value(&step, &undo), Some(Step::SpeakerMute { mute: false, toggle: false }));
+        assert_eq!(toggled_value(&step, &[]), None);
+    }
+
+    #[test]
+    fn the_last_step_of_each_setting_counts() {
+        let steps = vec![
+            Step::SpeakerMute { mute: true, toggle: false },
+            Step::Theme { dark: true, toggle: false },
+            Step::SpeakerMute { mute: false, toggle: false },
+        ];
+        let last: Vec<Step> = last_settings(&steps).into_iter().cloned().collect();
+        assert_eq!(last, vec![Step::Theme { dark: true, toggle: false }, Step::SpeakerMute { mute: false, toggle: false }]);
+    }
 
     fn notepad_step(on_restore: OnRestore) -> Step {
         Step::OpenApp {

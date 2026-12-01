@@ -94,8 +94,14 @@ pub enum Step {
         #[serde(default)]
         selected: bool,
     },
-    /// Flips the hidden attribute of the items selected in Explorer or on the desktop. Not restored.
-    SelectionHidden,
+    /// Hides or unhides the items selected in Explorer or on the desktop. Not restored.
+    /// `toggle`: hide unless all are hidden already. Older files have neither field and toggled.
+    SelectionHidden {
+        #[serde(default = "yes")]
+        hide: bool,
+        #[serde(default = "yes")]
+        toggle: bool,
+    },
     Theme { dark: bool, #[serde(default)] toggle: bool },
     MonitorOff,
 
@@ -263,7 +269,12 @@ pub enum ActiveWindowOp {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKey {
+    /// The media key: flips play and pause of the media Windows picks.
     PlayPause,
+    /// Plays the media Windows picks, unless it is playing already.
+    Play,
+    /// Pauses all media that is playing; restore plays it again.
+    Pause,
     Next,
     Previous,
 }
@@ -295,6 +306,7 @@ impl Step {
                 | Step::DesktopIcons { .. }
                 | Step::HiddenItems { .. }
                 | Step::Theme { .. }
+                | Step::Media { key: MediaKey::Pause }
         )
     }
 }
@@ -302,22 +314,6 @@ impl Step {
 /// Shortcuts made on first run, so a new user sees what the app can do.
 pub fn default_presets() -> Vec<Preset> {
     vec![
-        Preset {
-            id: "hidden-toggle".into(),
-            name: "숨긴 항목 전환".into(),
-            steps: vec![Step::HiddenItems { show: true, toggle: true }],
-            revert_after_min: None,
-        },
-        Preset {
-            id: "screen-share".into(),
-            name: "화면 공유 모드".into(),
-            steps: vec![
-                Step::HiddenItems { show: false, toggle: false },
-                Step::DesktopIcons { hide: true, toggle: false },
-                Step::MicMute { mute: true, toggle: false },
-            ],
-            revert_after_min: None,
-        },
         Preset {
             id: "mic-toggle".into(),
             name: "마이크 음소거 전환".into(),

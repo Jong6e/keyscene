@@ -69,7 +69,12 @@ fn run_arg(args: &[String]) -> Option<&String> {
 /// Who asked a shortcut to run or restore.
 #[derive(Clone, Copy, PartialEq)]
 enum Press {
-    User,
+    /// The shortcut or `--run`: a second press restores only while the settings the preset set
+    /// are still in place (see `engine::still_in_effect`); otherwise it runs the preset again.
+    Key,
+    /// The tray menu or the settings window, which show whether the preset is on: a second press
+    /// always restores.
+    Menu,
     /// "유지 시간" ran out: restore only, never run.
     Timer,
 }
@@ -448,7 +453,7 @@ fn cancel_revert(app: &AppHandle, id: &str) {
 
 fn perform(app: &AppHandle, action: &str) {
     if let Some(id) = action.strip_prefix("preset:") {
-        toggle_preset(app, id, system::foreground_app_window(), Press::User);
+        toggle_preset(app, id, system::foreground_app_window(), Press::Key);
     }
 }
 
@@ -519,6 +524,10 @@ fn load_journal(path: &std::path::Path) -> BTreeMap<String, Vec<engine::Undo>> {
 
 /// First press runs the shortcut; the next press restores what it changed. When the user has
 /// already put everything back by hand, a press runs it again instead of doing nothing.
+/// A shortcut key press looks at the PC first, never only at what Keyscene remembers: when a
+/// setting the preset sets no longer holds (changed by hand, or the preset was forgotten), the
+/// press runs it again, so it always moves toward the preset's state. The tray menu and the
+/// settings window show that the preset is on, so there a press while on always restores.
 fn toggle_preset(app: &AppHandle, id: &str, front: Option<system::WinRef>, by: Press) {
     let st = state(app);
     let preset = st.config.lock().unwrap().presets.iter().find(|p| p.id == id).cloned();
@@ -537,24 +546,46 @@ fn toggle_preset(app: &AppHandle, id: &str, front: Option<system::WinRef>, by: P
         cancel_revert(&app, &id);
         let pending = st.running.lock().unwrap().remove(&id);
         let pending = pending.filter(|undo| undo.iter().any(engine::Undo::still_applies));
+        // A shortcut key press looks at the PC once: a setting changed by hand since means the
+        // preset's state is put back in place (only what can safely run twice), not restored.
+        let drifted = by == Press::Key && pending.as_ref().is_some_and(|undo| !engine::still_in_effect(&preset.steps, undo));
         let errors = match (pending, by) {
-            (Some(undo), by) => engine::restore(undo, by == Press::User),
+            (Some(undo), by) if !drifted => engine::restore(undo, by != Press::Timer),
             (None, Press::Timer) => Vec::new(),
-            (None, Press::User) => {
-                let result = engine::run(&preset.steps, front);
+            (pending, _) => {
+                let steps = match &pending {
+                    Some(undo) => engine::rerun_steps(&preset.steps, undo),
+                    None => preset.steps.clone(),
+                };
+                let result = engine::run(&steps, front);
                 if let Some((hide, items)) = result.tree {
                     set_tree_undo(&app, hide, items);
                 }
-                // Nothing to undo (e.g. only "open a web page") -> the next press simply runs again.
-                // Same when it cycles window sets: the next press shows the next set, it doesn't
-                // first undo the other steps (that took an extra press per switch).
-                if !result.undo.is_empty() && !preset.cycles() {
-                    st.running.lock().unwrap().insert(id.clone(), result.undo);
-                    if let Some(minutes) = preset.revert_after_min {
-                        start_revert(&app, &id, minutes);
+                match pending {
+                    // Nothing could be put back in place (e.g. the setting can't be changed now):
+                    // restore instead, so the shortcut can always be turned off.
+                    Some(undo) if result.undo.is_empty() => {
+                        let mut errors = result.errors;
+                        errors.extend(engine::restore(undo, true));
+                        errors
+                    }
+                    pending => {
+                        // Keep what the first run found, so restoring still goes back to the state
+                        // before the first press (undo runs last entry first).
+                        let mut undo = pending.unwrap_or_default();
+                        undo.extend(result.undo);
+                        // Nothing to undo (e.g. only "open a web page") -> the next press simply runs
+                        // again. Same when it cycles window sets: the next press shows the next set,
+                        // it doesn't first undo the other steps (that took an extra press per switch).
+                        if !undo.is_empty() && !preset.cycles() {
+                            st.running.lock().unwrap().insert(id.clone(), undo);
+                            if let Some(minutes) = preset.revert_after_min {
+                                start_revert(&app, &id, minutes);
+                            }
+                        }
+                        result.errors
                     }
                 }
-                result.errors
             }
         };
         save_journal(&app);
@@ -1012,10 +1043,45 @@ fn delete_preset(app: AppHandle, id: String) -> Result<PresetsDto, String> {
     Ok(presets_snapshot(&app))
 }
 
+/// "복제": a copy right below the original with the same steps and options, but no key
+/// (one key can't run two shortcuts), named like Explorer does: "이름 - 복사본", then "(2)", "(3)"...
+#[tauri::command]
+fn duplicate_preset(app: AppHandle, id: String) -> Result<PresetsDto, String> {
+    {
+        let st = state(&app);
+        let mut c = st.config.lock().unwrap();
+        let i = c.presets.iter().position(|p| p.id == id).ok_or("단축키를 찾지 못했습니다. 창을 닫았다가 다시 여세요.")?;
+        let mut copy = c.presets[i].clone();
+        copy.id = new_preset_id();
+        while c.presets.iter().any(|p| p.id == copy.id) {
+            copy.id.push('0');
+        }
+        copy.name = copy_name(&copy.name, |n| c.presets.iter().any(|p| p.name == n));
+        c.presets.insert(i + 1, copy);
+    }
+    save_config(&app)?;
+    rebuild_menu(&app);
+    Ok(presets_snapshot(&app))
+}
+
+/// "이름 - 복사본", or "이름 - 복사본 (n)" with the first n not taken; kept within the 60-character name limit.
+fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = name.trim();
+    let base = if base.is_empty() { "새 단축키" } else { base };
+    (1..)
+        .map(|n| {
+            let suffix = if n == 1 { " - 복사본".to_string() } else { format!(" - 복사본 ({n})") };
+            let keep = 60usize.saturating_sub(suffix.chars().count());
+            format!("{}{suffix}", base.chars().take(keep).collect::<String>().trim_end())
+        })
+        .find(|candidate| !taken(candidate))
+        .unwrap()
+}
+
 #[tauri::command]
 fn run_preset(app: AppHandle, id: String) -> PresetsDto {
     // From the window, "the window in front" is Keyscene's own window, so none.
-    toggle_preset(&app, &id, None, Press::User);
+    toggle_preset(&app, &id, None, Press::Menu);
     presets_snapshot(&app)
 }
 
@@ -1128,7 +1194,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 engine::unmute_all_sets();
                 app.exit(0)
             }
-            id if id.starts_with("preset:") => toggle_preset(app, &id["preset:".len()..], None, Press::User),
+            id if id.starts_with("preset:") => toggle_preset(app, &id["preset:".len()..], None, Press::Menu),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -1289,6 +1355,7 @@ fn main() {
             get_presets,
             save_preset,
             delete_preset,
+            duplicate_preset,
             run_preset,
             list_apps,
             list_browsers,
@@ -1314,6 +1381,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_names() {
+        assert_eq!(copy_name("회의", |_| false), "회의 - 복사본");
+        let taken = ["회의 - 복사본", "회의 - 복사본 (2)"];
+        assert_eq!(copy_name("회의", |n| taken.contains(&n)), "회의 - 복사본 (3)");
+        assert_eq!(copy_name("  ", |_| false), "새 단축키 - 복사본");
+        let long = "가".repeat(60);
+        let copy = copy_name(&long, |_| false);
+        assert_eq!(copy.chars().count(), 60);
+        assert!(copy.ends_with(" - 복사본"));
+    }
 
     #[test]
     fn shortcut_labels() {

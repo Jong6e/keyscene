@@ -191,8 +191,8 @@ mod tests {
     fn presets_default_only_when_missing() {
         let path = temp_file("presets", r#"{"version":3,"hotkeys":{}}"#);
         let (cfg, _) = load(&path);
-        assert_eq!(cfg.presets.len(), 3);
-        assert_eq!(cfg.presets[0].name, "숨긴 항목 전환");
+        assert_eq!(cfg.presets.len(), 1);
+        assert_eq!(cfg.presets[0].name, "마이크 음소거 전환");
         let path = temp_file("nopresets", r#"{"version":3,"hotkeys":{},"presets":[]}"#);
         let (cfg, _) = load(&path);
         assert!(cfg.presets.is_empty(), "a list the user emptied must stay empty");
@@ -209,7 +209,8 @@ mod tests {
                 Step::SpeakerMute { mute: true, toggle: false },
                 Step::HiddenItems { show: true, toggle: true },
                 Step::FolderTree { path: String::new(), hide: true, include_self: true, selected: true },
-                Step::SelectionHidden,
+                Step::SelectionHidden { hide: true, toggle: false },
+                Step::Media { key: MediaKey::Pause },
                 Step::ShowDesktop,
                 Step::OpenApp {
                     app: AppRef { source: AppSource::Installed, id: "Claude_pzs8sxrjxfjjc!Claude".into(), name: "Claude".into(), args: String::new() },
@@ -271,6 +272,16 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn steps_saved_before_fixed_states_keep_toggling() {
+        use crate::preset::*;
+        // Before 재생/일시 정지 and a fixed 숨기기 existed, the selection step always flipped.
+        let old = r#"{"kind":"selection_hidden"}"#;
+        assert_eq!(serde_json::from_str::<Step>(old).unwrap(), Step::SelectionHidden { hide: true, toggle: true });
+        let key = r#"{"kind":"media","key":"play_pause"}"#;
+        assert_eq!(serde_json::from_str::<Step>(key).unwrap(), Step::Media { key: MediaKey::PlayPause });
     }
 
     #[test]
