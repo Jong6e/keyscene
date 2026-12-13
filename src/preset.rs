@@ -14,6 +14,35 @@ pub struct Preset {
     /// Restore by itself this many minutes after running. None = only when pressed again.
     #[serde(default)]
     pub revert_after_min: Option<u32>,
+    /// Turned off with the switch on its card: its key is not registered (so another shortcut
+    /// that is on may use the same key). The tray menu, the window and `--run` still run it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub off: bool,
+    /// Whether it is on or off when Windows starts Keyscene at sign-in.
+    #[serde(default, skip_serializing_if = "OnStartup::is_keep")]
+    pub on_startup: OnStartup,
+}
+
+/// "PC 시작 시": the on/off state a shortcut is put in when Keyscene starts with Windows
+/// (like `initial_state` of a Home Assistant automation). Not applied when started by hand.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnStartup {
+    /// As it was when Keyscene last ran.
+    #[default]
+    Keep,
+    On,
+    Off,
+}
+
+impl OnStartup {
+    fn is_keep(&self) -> bool {
+        *self == OnStartup::Keep
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One step. JSON: {"kind": "speaker_mute", ...fields}
@@ -280,6 +309,16 @@ pub enum MediaKey {
 }
 
 impl Preset {
+    /// The on/off state after Windows started Keyscene. True when it changed.
+    pub fn apply_startup(&mut self) -> bool {
+        let off = match self.on_startup {
+            OnStartup::Keep => return false,
+            OnStartup::On => false,
+            OnStartup::Off => true,
+        };
+        std::mem::replace(&mut self.off, off) != off
+    }
+
     /// True when the shortcut cycles window sets (two or more): every press runs the steps again
     /// and moves on to the next set, so it never keeps anything to put back.
     pub fn cycles(&self) -> bool {
@@ -319,6 +358,8 @@ pub fn default_presets() -> Vec<Preset> {
             name: "마이크 음소거 전환".into(),
             steps: vec![Step::MicMute { mute: true, toggle: true }],
             revert_after_min: None,
+            off: false,
+            on_startup: OnStartup::Keep,
         },
     ]
 }

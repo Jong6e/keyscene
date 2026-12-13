@@ -243,6 +243,8 @@ mod tests {
                 },
             ],
             revert_after_min: Some(10),
+            off: true,
+            on_startup: OnStartup::On,
         });
         let path = temp_file("steps", "{}");
         save(&path, &cfg).unwrap();
@@ -250,9 +252,37 @@ mod tests {
         let last = cfg.presets.len() - 1;
         assert_eq!(back.presets[last].steps, cfg.presets[last].steps);
         assert_eq!(back.presets[last].revert_after_min, Some(10));
+        assert!(back.presets[last].off);
+        assert_eq!(back.presets[last].on_startup, OnStartup::On);
         let json = fs::read_to_string(&path).unwrap();
         assert!(json.contains(r#""kind": "open_app""#) && json.contains(r#""kind": "specific""#));
         assert!(json.contains(r#""when": "if_running""#) && json.contains(r#""kind": "window_sets""#));
+    }
+
+    #[test]
+    fn shortcuts_saved_before_the_switch_are_on() {
+        use crate::preset::*;
+        let p: Preset = serde_json::from_str(r#"{"id":"p","name":"a","steps":[]}"#).unwrap();
+        assert!(!p.off);
+        assert_eq!(p.on_startup, OnStartup::Keep);
+        // Written only when not the default, so older files and new ones read the same.
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("off") && !json.contains("on_startup"), "{json}");
+    }
+
+    #[test]
+    fn start_with_windows_sets_the_fixed_state() {
+        use crate::preset::*;
+        let mut p: Preset = serde_json::from_str(r#"{"id":"p","name":"a","steps":[],"off":true}"#).unwrap();
+        assert!(!p.apply_startup(), "그대로: left as it was");
+        assert!(p.off);
+        p.on_startup = OnStartup::On;
+        assert!(p.apply_startup());
+        assert!(!p.off);
+        assert!(!p.apply_startup(), "already on: nothing changed");
+        p.on_startup = OnStartup::Off;
+        assert!(p.apply_startup());
+        assert!(p.off);
     }
 
     #[test]

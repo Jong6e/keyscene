@@ -52,6 +52,43 @@ fn known_action(app: &AppHandle, id: &str) -> bool {
     id.strip_prefix("preset:").is_some_and(|pid| state(app).config.lock().unwrap().presets.iter().any(|p| p.id == pid))
 }
 
+/// Whether the shortcut behind "preset:<id>" is turned off with its switch (its key is not registered).
+fn is_off(cfg: &config::Config, action: &str) -> bool {
+    action.strip_prefix("preset:").is_some_and(|pid| cfg.presets.iter().any(|p| p.id == pid && p.off))
+}
+
+/// Another shortcut that is on and has the key `spec`: two that are on can't share a key, but one
+/// that is off may have the same key as one that is on.
+fn key_owner(cfg: &config::Config, action: &str, spec: &str) -> Option<String> {
+    let wanted = spec.parse::<Shortcut>().ok()?;
+    cfg.hotkeys
+        .iter()
+        .find(|(other, other_spec)| *other != action && !is_off(cfg, other) && other_spec.parse::<Shortcut>().ok() == Some(wanted))
+        .map(|(other, _)| other.clone())
+}
+
+/// Turns off each shortcut that is on but has the key of one higher in the list that is on, and
+/// says so: "F16은(는) '회의 모드'에서 쓰고 있어 '게임 모드'를 켜지 않았습니다."
+fn keep_first_key(cfg: &mut config::Config) -> Vec<String> {
+    let mut taken: Vec<(Shortcut, String)> = Vec::new();
+    let mut notes = Vec::new();
+    for p in &mut cfg.presets {
+        let Some(spec) = cfg.hotkeys.get(&format!("preset:{}", p.id)) else { continue };
+        let Ok(key) = spec.parse::<Shortcut>() else { continue };
+        if p.off {
+            continue;
+        }
+        match taken.iter().find(|(k, _)| *k == key) {
+            Some((_, owner)) => {
+                p.off = true;
+                notes.push(format!("{}은(는) '{owner}'에서 쓰고 있어 '{}'을(를) 켜지 않았습니다.", hotkey_label(spec), p.name));
+            }
+            None => taken.push((key, p.name.clone())),
+        }
+    }
+    notes
+}
+
 /// The shortcut `keyscene.exe --run X` names, by its id or by the name shown in the window.
 fn command_line_action(app: &AppHandle, key: &str) -> Option<String> {
     let st = state(app);
@@ -142,6 +179,8 @@ struct PresetDto {
     steps: Vec<preset::Step>,
     hotkey: PresetHotkeyDto,
     revert_after_min: Option<u32>,
+    off: bool,
+    on_startup: preset::OnStartup,
     /// Minutes until "유지 시간" ends and it goes back, while that is pending.
     revert_left_min: Option<u64>,
     running: bool,
@@ -328,7 +367,7 @@ fn sync_now(app: &AppHandle) {
         let running = st.running.lock().unwrap();
         for (id, item) in &m.presets {
             if let Some(p) = cfg.presets.iter().find(|p| &p.id == id) {
-                let _ = item.set_text(item_label(&p.name, cfg.hotkeys.get(&format!("preset:{id}")), cfg.paused));
+                let _ = item.set_text(item_label(&p.name, cfg.hotkeys.get(&format!("preset:{id}")), cfg.paused || p.off));
                 let _ = item.set_checked(running.contains_key(id));
             }
         }
@@ -402,6 +441,8 @@ fn presets_snapshot(app: &AppHandle) -> PresetsDto {
                         error: hotkey_errors.get(&key).cloned(),
                     },
                     revert_after_min: p.revert_after_min,
+                    off: p.off,
+                    on_startup: p.on_startup,
                     revert_left_min: revert.get(&p.id).map(|(_, at)| minutes_left(*at)),
                     running: running.contains_key(&p.id),
                     busy: busy.contains(&p.id),
@@ -700,12 +741,23 @@ fn apply_hotkeys_now(app: &AppHandle) {
     let _ = gs.unregister_all();
     let st = state(app);
     let cfg = st.config.lock().unwrap().clone();
-    let mut registered = Vec::new();
+    let mut registered: Vec<(Shortcut, String)> = Vec::new();
     let mut errors = BTreeMap::new();
     let suspended = st.suspended_by.lock().unwrap().is_some();
     if !cfg.paused && !suspended {
-        for (action, spec) in &cfg.hotkeys {
+        // Shortcuts that are off keep their key but don't register it. In list order, so when two
+        // that are on have the same key (a start with Windows can turn both on), the higher one
+        // gets it and the other shows why it doesn't work.
+        let place = |action: &str| cfg.presets.iter().position(|p| action.strip_prefix("preset:") == Some(p.id.as_str()));
+        let mut keys: Vec<_> = cfg.hotkeys.iter().filter(|(action, _)| !is_off(&cfg, action)).collect();
+        keys.sort_by_key(|(action, _)| place(action));
+        for (action, spec) in keys {
             match spec.parse::<Shortcut>() {
+                Ok(s) if registered.iter().any(|(r, _)| *r == s) => {
+                    let owner = registered.iter().find(|(r, _)| *r == s).map(|(_, a)| a.as_str()).unwrap_or_default();
+                    let name = cfg.presets.iter().find(|p| owner.strip_prefix("preset:") == Some(p.id.as_str())).map_or("다른 단축키".into(), |p| format!("'{}'", p.name));
+                    errors.insert(action.clone(), format!("{}은(는) 켜져 있는 {name}와(과) 겹쳐 작동하지 않습니다. 둘 중 하나를 끄세요", hotkey_label(spec)));
+                }
                 Ok(s) if gs.register(s).is_ok() => registered.push((s, action.clone())),
                 Ok(_) => {
                     errors.insert(action.clone(), format!("{}은(는) 다른 프로그램이 이미 쓰고 있습니다", hotkey_label(spec)));
@@ -863,12 +915,26 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<StateDto, String> {
 
 /// The autostart plugin writes the path without quotes. A path with spaces
 /// (C:\Users\Hong Gildong\...) then relies on Windows guessing where the program name ends,
-/// so write it again in quotes.
+/// so write it again in quotes, with STARTED_BY_WINDOWS so a start at sign-in can be told apart.
 fn quote_autostart_path() {
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     let Ok(exe) = std::env::current_exe() else { return };
     if let Ok(key) = reg::Key::open_write(RUN) {
-        let _ = key.set_string("Keyscene", &format!("\"{}\"", exe.display()));
+        let _ = key.set_string("Keyscene", &format!("\"{}\" {STARTED_BY_WINDOWS}", exe.display()));
+    }
+}
+
+/// Added to the 시작 프로그램 entry: Keyscene was started by Windows at sign-in ("PC 시작 시").
+const STARTED_BY_WINDOWS: &str = "--autostart";
+
+/// Entries written by older versions lack STARTED_BY_WINDOWS: add it for the next sign-in. Only
+/// when the entry starts this very program, so a test build or a second copy never takes it over.
+fn add_autostart_flag() {
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(entry) = reg::read_string(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, RUN, "Keyscene") else { return };
+    if !entry.contains(STARTED_BY_WINDOWS) && entry.trim_matches('"').eq_ignore_ascii_case(&exe.display().to_string()) {
+        quote_autostart_path();
     }
 }
 
@@ -907,14 +973,13 @@ fn set_hotkey(app: AppHandle, action: String, spec: Option<String>) -> Result<St
     }
     let st = state(&app);
     if let Some(s) = &spec {
-        let wanted = s.parse::<Shortcut>().map_err(|_| "이 조합은 단축키로 쓸 수 없습니다.".to_string())?;
+        s.parse::<Shortcut>().map_err(|_| "이 조합은 단축키로 쓸 수 없습니다.".to_string())?;
         let cfg = st.config.lock().unwrap().clone();
-        for (other, other_spec) in &cfg.hotkeys {
-            if *other != action && other_spec.parse::<Shortcut>().ok() == Some(wanted) {
-                apply_hotkeys(&app);
-                let other_name = action_name(&app, other);
-                return Err(format!("{}은(는) 이미 {}에 쓰고 있습니다.", hotkey_label(s), other_name));
-            }
+        // A shortcut that is off may take the key of one that is on; it can't be turned on then.
+        if let Some(other) = key_owner(&cfg, &action, s).filter(|_| !is_off(&cfg, &action)) {
+            apply_hotkeys(&app);
+            let other_name = action_name(&app, &other);
+            return Err(format!("{}은(는) 이미 {}에 쓰고 있습니다.", hotkey_label(s), other_name));
         }
     }
     let old = {
@@ -1004,10 +1069,14 @@ fn save_preset(app: AppHandle, preset: preset::Preset) -> Result<PresetsDto, Str
         let mut c = st.config.lock().unwrap();
         if preset.id.is_empty() {
             preset.id = new_preset_id();
+            preset.off = false;
             c.presets.push(preset);
             true
         } else if let Some(slot) = c.presets.iter_mut().find(|p| p.id == preset.id) {
             let renamed = slot.name != preset.name;
+            // Only the card's switch (set_preset_on) turns it on or off; a save queued before a
+            // click on the switch must not undo it.
+            preset.off = slot.off;
             *slot = preset;
             renamed
         } else {
@@ -1018,6 +1087,32 @@ fn save_preset(app: AppHandle, preset: preset::Preset) -> Result<PresetsDto, Str
     if menu_changed {
         rebuild_menu(&app);
     }
+    Ok(presets_snapshot(&app))
+}
+
+/// The switch on a shortcut's card. Off: its key stops working (the tray menu and the window still
+/// run it, so one that is on can still be put back). On: refused while another shortcut that is
+/// on has the same key.
+#[tauri::command]
+fn set_preset_on(app: AppHandle, id: String, on: bool) -> Result<PresetsDto, String> {
+    let action = format!("preset:{id}");
+    {
+        let st = state(&app);
+        let mut c = st.config.lock().unwrap();
+        if on {
+            if let Some(spec) = c.hotkeys.get(&action) {
+                if let Some(other) = key_owner(&c, &action, spec) {
+                    let name = c.presets.iter().find(|p| other.strip_prefix("preset:") == Some(p.id.as_str())).map_or("다른 단축키".into(), |p| format!("'{}'", p.name));
+                    return Err(format!("{}은(는) 켜져 있는 {name}에서 쓰고 있어 켤 수 없습니다. {name}을(를) 먼저 끄세요.", hotkey_label(spec)));
+                }
+            }
+        }
+        let p = c.presets.iter_mut().find(|p| p.id == id).ok_or("단축키를 찾지 못했습니다. 창을 닫았다가 다시 여세요.")?;
+        p.off = !on;
+    }
+    apply_hotkeys(&app);
+    sync(&app);
+    save_config(&app)?;
     Ok(presets_snapshot(&app))
 }
 
@@ -1226,6 +1321,8 @@ fn main() {
             // `keyscene.exe --run "<name>"` lets launchers such as a mouse button run a shortcut.
             match run_arg(&args).and_then(|k| command_line_action(app, k)) {
                 Some(a) => perform(app, &a),
+                // Started again at sign-in while already running: nothing to show.
+                None if args.iter().any(|a| a == STARTED_BY_WINDOWS) => {}
                 None => open_settings(app),
             }
         }))
@@ -1288,7 +1385,20 @@ fn main() {
             // Programs a window set muted when Keyscene last quit or crashed get their sound back.
             engine::init_muted(dir.join("muted.json"));
             let first_run = !path.exists();
-            let (cfg, mut warning) = config::load(&path);
+            let (mut cfg, mut warning) = config::load(&path);
+            // "PC 시작 시": started by Windows at sign-in, each shortcut takes the state it is set to.
+            let started_by_windows = std::env::args().any(|a| a == STARTED_BY_WINDOWS);
+            let mut reset = false;
+            let mut clashes = Vec::new();
+            if started_by_windows && warning.is_none() {
+                for p in &mut cfg.presets {
+                    reset |= p.apply_startup();
+                }
+                // Same rule as the switch: of two that are on with the same key, the later one
+                // stays off, and the notice says why.
+                clashes = keep_first_key(&mut cfg);
+                reset |= !clashes.is_empty();
+            }
             if let Some(w) = &warning {
                 errlog::error(w);
             }
@@ -1297,6 +1407,14 @@ fn main() {
             journal.retain(|id, _| cfg.presets.iter().any(|p| &p.id == id));
             if !journal.is_empty() && warning.is_none() {
                 warning = Some("원래대로 하지 않은 단축키가 남아 있습니다. 트레이 메뉴에서 누르면 원래대로 돌아갑니다.".into());
+            }
+            if !clashes.is_empty() {
+                let text = clashes.join(" ");
+                errlog::error(&text);
+                warning = Some(match warning {
+                    Some(w) => format!("{text} {w}"),
+                    None => text,
+                });
             }
             app.manage(AppState {
                 config: Mutex::new(cfg),
@@ -1320,6 +1438,10 @@ fn main() {
             let h = handle.clone();
             winplace::on_placed(move |r| remember_settings_window(&h, r));
             build_tray(&handle)?;
+            if reset {
+                let _ = save_config(&handle);
+            }
+            add_autostart_flag();
             apply_hotkeys(&handle);
             // Windows tells us when these change; nothing polls.
             let h = handle.clone();
@@ -1356,6 +1478,7 @@ fn main() {
             save_preset,
             delete_preset,
             duplicate_preset,
+            set_preset_on,
             run_preset,
             list_apps,
             list_browsers,
@@ -1403,6 +1526,22 @@ mod tests {
         assert_eq!(hotkey_label("Shift+NumpadAdd"), "Shift+NumpadAdd");
         assert_eq!(hotkey_label("Control+Digit0"), "Ctrl+0");
         assert_eq!(hotkey_label("F12"), "F12");
+    }
+
+    #[test]
+    fn a_clash_at_start_leaves_the_lower_shortcut_off() {
+        let mut cfg = config::Config::default();
+        let preset = |id: &str, name: &str, off: bool| -> preset::Preset {
+            serde_json::from_value(serde_json::json!({ "id": id, "name": name, "steps": [], "off": off })).unwrap()
+        };
+        cfg.presets = vec![preset("a", "회의 모드", false), preset("b", "게임 모드", false), preset("c", "쉬기", true), preset("d", "작업", false)];
+        for (id, key) in [("a", "F16"), ("b", "F16"), ("c", "F16"), ("d", "F17")] {
+            cfg.hotkeys.insert(format!("preset:{id}"), key.into());
+        }
+        let notes = keep_first_key(&mut cfg);
+        let off: Vec<bool> = cfg.presets.iter().map(|p| p.off).collect();
+        assert_eq!(off, [false, true, true, false]);
+        assert_eq!(notes, ["F16은(는) '회의 모드'에서 쓰고 있어 '게임 모드'을(를) 켜지 않았습니다."]);
     }
 
     #[test]

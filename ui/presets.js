@@ -241,7 +241,7 @@ function showListError(text) {
 const saveChains = {};
 function savePreset(p) {
   const body = { id: p.id, name: (nameDrafts[p.id] ?? p.name).trim() || NEW_NAME, steps: p.steps,
-    revert_after_min: p.revert_after_min ?? null };
+    revert_after_min: p.revert_after_min ?? null, on_startup: p.on_startup ?? "keep" };
   const run = async () => {
     try {
       const data = await invoke("save_preset", { preset: body });
@@ -346,6 +346,19 @@ async function runPreset(id) {
     cardErrors[id] = String(err);
   } finally {
     busy.delete(id);
+    renderList();
+  }
+}
+
+/// The switch on a card: off = its key stops working (the tray and 실행 still run it). Turning on
+/// is refused while another shortcut that is on has the same key; the reason shows under the card.
+async function setOn(id, on) {
+  try {
+    const data = await invoke("set_preset_on", { id, on });
+    delete chipErrors[id];
+    applyData(data);
+  } catch (err) {
+    chipErrors[id] = String(err);
     renderList();
   }
 }
@@ -469,13 +482,16 @@ function renderCard(p) {
       p.running ? h("span", { class: "preset-status" }, runningText(p)) : null,
       open || summary === name.trim() ? null : h("span", { class: "sub summary" }, summary)),
     chip,
+    h("button", { type: "button", class: "switch", role: "switch", "aria-checked": p.off ? "false" : "true",
+      "aria-label": `${name} 사용`, title: p.off ? "꺼짐: 키가 작동하지 않습니다" : "켜짐", "data-key": `onoff:${p.id}`,
+      onclick: () => setOn(p.id, !!p.off) }, h("span")),
     h("button", {
       type: "button", class: "icon-button", "aria-expanded": open ? "true" : "false", "aria-controls": open ? bodyId : null,
       "aria-label": `${name} ${open ? "접기" : "펼치기"}`, "data-key": `toggle:${p.id}`,
       onclick: () => setOpen(open ? null : p.id),
     }, icon(open ? "chevronUp" : "chevronDown")));
 
-  const card = h("article", { class: `card preset${p.running ? " running" : ""}${open ? " open" : ""}`, "data-id": p.id, "aria-label": name },
+  const card = h("article", { class: `card preset${p.running ? " running" : ""}${p.off ? " off" : ""}${open ? " open" : ""}`, "data-id": p.id, "aria-label": name },
     head,
     h("p", { class: `help${recording ? " hint" : ""}`, "data-help": action, hidden: !helpText }, helpText ?? ""));
 
@@ -495,7 +511,8 @@ function renderCard(p) {
     h("button", { type: "button", class: "add-step", "data-key": `add:${p.id}`, onclick: () => openPicker(p.id) },
       icon("plus"), "동작 추가"),
     // Only worth offering when something would be undone.
-    !cycles(p) && p.steps.some(isRestorable) ? revertRow(p) : null);
+    !cycles(p) && p.steps.some(isRestorable) ? revertRow(p) : null,
+    startupRow(p));
 
   const error = cardErrors[p.id] ?? p.last_error;
   // Busy here (a click) or in the backend (the shortcut): no second run, no delete until it ends.
@@ -558,6 +575,21 @@ function revertRow(p) {
   return h("div", { class: "option-row revert-row" },
     h("span", { class: "label" }, h("span", { id: labelId }, "유지 시간")),
     el);
+}
+
+const STARTUP_OPTIONS = [{ value: "keep", label: "그대로" }, { value: "on", label: "켜기" }, { value: "off", label: "끄기" }];
+
+/// "PC 시작 시: 그대로 / 켜기 / 끄기": the card's switch is set to this when Windows starts Keyscene.
+function startupRow(p) {
+  const labelId = `startup-label-${p.id}`;
+  const { el, combo } = comboField(STARTUP_OPTIONS, p.on_startup ?? "keep",
+    (v) => update(p.id, (x) => { x.on_startup = v; }), labelId);
+  combo.button.dataset.key = `startup:${p.id}`; // focus comes back here after the redraw
+  const noAutostart = (p.on_startup ?? "keep") !== "keep" && state?.autostart === false;
+  return h("div", { class: "option-row startup-row" },
+    h("span", { class: "label" }, h("span", { id: labelId }, "PC 시작 시")),
+    el,
+    noAutostart ? h("span", { class: "note warn" }, "Windows 시작 시 자동 실행(⚙)이 꺼져 있어 적용되지 않습니다.") : null);
 }
 
 /// Picture for steps that do not point at an app or file (ICONS names in components.js).
